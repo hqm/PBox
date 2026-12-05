@@ -38,6 +38,30 @@ Random gas at 8% density, cell updates per second (cells × phases / time):
 The RTX 5090 numbers come from `tests/cuda_harness.cu`, which runs the same
 kernel source without Rust (see below).
 
+## Viewer
+
+```bash
+cargo run --release --bin salt-view                     # Rule5 seed, 256³, fastest engine
+cargo run --release --bin salt-view -- --seed random --density 0.08 --size 512 --run
+```
+
+The engine runs on its own thread, flat out by default or at a set number of
+phases per second. The window samples the state at a set rate (default 30 per
+second) and skips everything in between, so display speed never slows the GPU.
+A second thread turns each sample into a point list. If it is still busy when
+the next sample is due, that sample is dropped. Above the point budget (default
+2M), every k-th cell is drawn, so the view stays evenly sampled.
+
+Cells are drawn as shaded sphere sprites in the Java sketch's colours (parity
+and state). Space runs or pauses, N steps one phase, C one 6-phase cycle, T
+reverses time, R resets with the setup in the side panel, and P saves the window
+as `salt-<clock>.png`. Drag to orbit, right-drag to pan, scroll to zoom.
+`--shot FILE.png --shot-after SECONDS` saves one image and quits.
+
+On an M3, Rule5 at 256³ runs at about 17.5k phases/s while showing 30
+samples/s. A 512³ gas at 8% density (10.7M cells) runs at about 950 phases/s and
+draws 1.8M points per sample.
+
 ## How the rule becomes a stencil
 
 The Java code walks the cells of the active parity and proposes four knight-move
@@ -63,8 +87,9 @@ also need `nx` to be a multiple of 64. Java's `gridSize = 100` world
 ## Use
 
 ```bash
-cargo build --release                      # Mac: cpu + metal engines
+cargo build --release                      # Mac: cpu + metal engines, salt + salt-view
 cargo build --release --features cuda      # Linux + CUDA toolkit (nvcc on PATH)
+cargo build --release --no-default-features --features cuda   # headless GPU box: no viewer
 ```
 
 ```bash
@@ -103,8 +128,11 @@ It prints the same FNV checksum that `salt run` / `salt bench` print.
 - `src/kernels/salt.cu`, `src/kernels/salt.metal`: thin per-API wrappers
 - `src/cuda.rs`, `src/metal.rs`: engines
 - `src/seeds.rs`: starting configurations from the Java rules
+- `src/points.rs`: sampled state to a display point list
+- `src/bin/salt-view/`: the viewer (`sim.rs` engine thread, `render.rs` OpenGL points, `main.rs` UI)
 
 ## Not ported
 
 `Rule3` (unfinished in the Java) and `Rule4` (the 12-phase shuttle rule) are not
-ported. The interactive viewer stays in `../pbox-rs`, which still steps on the CPU.
+ported. Cell editing with a cursor, from the Java sketch, is not in `salt-view`.
+The older `../pbox-rs` viewer has it, but steps on the CPU.

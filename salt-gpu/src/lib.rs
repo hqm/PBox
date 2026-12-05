@@ -28,6 +28,7 @@
 
 pub mod cpu;
 pub mod packed;
+pub mod points;
 pub mod reference;
 pub mod seeds;
 
@@ -180,6 +181,51 @@ pub trait Engine {
     fn step(&mut self, n: u32, forward: bool);
     /// Block until queued work has finished (for timing).
     fn sync(&mut self) {}
+    /// A copy of the current state in the engine's own format, for display.
+    /// Packed engines return their words, which is 8x smaller than `download`.
+    fn sample(&mut self) -> Sample {
+        Sample::Bytes(self.download())
+    }
+}
+
+/// Snapshot of an engine's state (see `points::extract`).
+pub enum Sample {
+    Bytes(Lattice),
+    Packed { layout: packed::Layout, words: Vec<u64> },
+}
+
+/// Engines this build can make, fastest first.
+pub fn engine_names() -> Vec<&'static str> {
+    let mut v = vec![];
+    if cfg!(feature = "cuda") {
+        v.extend(["cuda-packed", "cuda"]);
+    }
+    if cfg!(target_os = "macos") {
+        v.extend(["metal-packed", "metal"]);
+    }
+    v.extend(["cpu-packed", "cpu", "ref"]);
+    v
+}
+
+pub fn default_engine() -> &'static str {
+    engine_names()[0]
+}
+
+pub fn make_engine(name: &str, dims: Dims) -> Result<Box<dyn Engine + Send>, String> {
+    match name {
+        "ref" => Ok(Box::new(reference::Reference::new(dims))),
+        "cpu" => Ok(Box::new(cpu::Cpu::new(dims))),
+        "cpu-packed" => Ok(Box::new(packed::PackedCpu::new(dims)?)),
+        #[cfg(target_os = "macos")]
+        "metal" => Ok(Box::new(metal::MetalEngine::new(dims, false)?)),
+        #[cfg(target_os = "macos")]
+        "metal-packed" => Ok(Box::new(metal::MetalEngine::new(dims, true)?)),
+        #[cfg(feature = "cuda")]
+        "cuda" => Ok(Box::new(cuda::CudaEngine::new(dims, false)?)),
+        #[cfg(feature = "cuda")]
+        "cuda-packed" => Ok(Box::new(cuda::CudaEngine::new(dims, true)?)),
+        other => Err(format!("engine '{other}' is not available in this build")),
+    }
 }
 
 /// Clock bookkeeping shared by the engines: the phase clocks for a run of `n`.

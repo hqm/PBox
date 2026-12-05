@@ -216,6 +216,9 @@ impl Engine for PackedCpu {
     fn download(&mut self) -> Lattice {
         unpack(&self.cur, self.layout)
     }
+    fn sample(&mut self) -> crate::Sample {
+        crate::Sample::Packed { layout: self.layout, words: self.cur.clone() }
+    }
     fn step(&mut self, n: u32, forward: bool) {
         for c in run_clocks(&mut self.clock, n, forward) {
             apply_phase(&self.cur, &mut self.next, self.layout, phase_params(c));

@@ -144,6 +144,14 @@ impl Engine for MetalEngine {
             Store::Packed { layout, bufs, cur } => unpack(slice(&bufs[*cur], layout.words()), *layout),
         }
     }
+    fn sample(&mut self) -> crate::Sample {
+        match &self.store {
+            Store::Bytes(_) => crate::Sample::Bytes(self.download()),
+            Store::Packed { layout, bufs, cur } => {
+                crate::Sample::Packed { layout: *layout, words: slice::<u64>(&bufs[*cur], layout.words()).to_vec() }
+            }
+        }
+    }
     fn step(&mut self, n: u32, forward: bool) {
         let clocks = run_clocks(&mut self.clock, n, forward);
         self.run(&clocks);

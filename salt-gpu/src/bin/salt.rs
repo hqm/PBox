@@ -7,33 +7,10 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use salt_gpu::{cpu::Cpu, reference::Reference, seeds, Dims, Engine, Lattice};
-
-fn make_engine(name: &str, dims: Dims) -> Result<Box<dyn Engine>, String> {
-    match name {
-        "ref" => Ok(Box::new(Reference::new(dims))),
-        "cpu" => Ok(Box::new(Cpu::new(dims))),
-        "cpu-packed" => Ok(Box::new(salt_gpu::packed::PackedCpu::new(dims)?)),
-        #[cfg(target_os = "macos")]
-        "metal" => Ok(Box::new(salt_gpu::metal::MetalEngine::new(dims, false)?)),
-        #[cfg(target_os = "macos")]
-        "metal-packed" => Ok(Box::new(salt_gpu::metal::MetalEngine::new(dims, true)?)),
-        #[cfg(feature = "cuda")]
-        "cuda" => Ok(Box::new(salt_gpu::cuda::CudaEngine::new(dims, false)?)),
-        #[cfg(feature = "cuda")]
-        "cuda-packed" => Ok(Box::new(salt_gpu::cuda::CudaEngine::new(dims, true)?)),
-        other => Err(format!("engine '{other}' is not available in this build")),
-    }
-}
+use salt_gpu::{default_engine, make_engine, seeds, Dims, Lattice};
 
 fn default_gpu() -> &'static str {
-    if cfg!(feature = "cuda") {
-        "cuda-packed"
-    } else if cfg!(target_os = "macos") {
-        "metal-packed"
-    } else {
-        "cpu"
-    }
+    default_engine()
 }
 
 struct Args {

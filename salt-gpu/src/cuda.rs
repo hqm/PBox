@@ -105,6 +105,14 @@ impl Engine for CudaEngine {
             Store::Packed { layout, cur, .. } => unpack(&self.stream.clone_dtoh(cur).expect("download"), *layout),
         }
     }
+    fn sample(&mut self) -> crate::Sample {
+        match &self.store {
+            Store::Bytes(_) => crate::Sample::Bytes(self.download()),
+            Store::Packed { layout, cur, .. } => {
+                crate::Sample::Packed { layout: *layout, words: self.stream.clone_dtoh(cur).expect("download") }
+            }
+        }
+    }
     fn step(&mut self, n: u32, forward: bool) {
         let d = self.dims;
         let (nx, ny, nz) = (d.x as i32, d.y as i32, d.z as i32);
