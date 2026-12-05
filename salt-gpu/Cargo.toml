@@ -25,8 +25,9 @@ name = "salt-view"
 required-features = ["view"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
-metal = "0.33"
-objc = "0.2"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
 
 [profile.release]
 lto = true

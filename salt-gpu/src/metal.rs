@@ -2,13 +2,32 @@
 //! `metal-packed` (64 cells per word, double buffered). Buffers use shared
 //! storage, so upload and download are memcpys over unified memory.
 
-use metal::{Buffer, CommandQueue, ComputePipelineState, Device, MTLResourceOptions, MTLSize};
+use std::ffi::c_void;
+use std::ptr::NonNull;
+
+use objc2::rc::{autoreleasepool, Retained};
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
+use objc2_metal::{
+    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder,
+    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLMathMode, MTLResourceOptions,
+    MTLSize,
+};
 
 use crate::packed::{pack, planes_for, unpack, Layout};
 use crate::{phase_params, run_clocks, Dims, Engine, Lattice, PhaseParams};
 
+// MTLCreateSystemDefaultDevice returns no device unless CoreGraphics is linked.
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {}
+
 /// Phases encoded per command buffer.
 const BATCH: usize = 4096;
+
+type Device = Retained<ProtocolObject<dyn MTLDevice>>;
+type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+type Queue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
+type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
 enum Store {
     Bytes(Buffer),
@@ -20,11 +39,16 @@ pub struct MetalEngine {
     dims: Dims,
     clock: i32,
     device: Device,
-    queue: CommandQueue,
+    queue: Queue,
     /// Pipelines for the XY, YZ and XZ planes.
-    pipes: [ComputePipelineState; 3],
+    pipes: [Pipeline; 3],
     store: Store,
 }
+
+// Metal devices, queues, pipeline states and buffers are thread-safe (Apple's
+// Metal guide, "Multithreading"); the engine moves to the viewer's sim thread
+// and is only ever used by one thread at a time.
+unsafe impl Send for MetalEngine {}
 
 pub fn source() -> String {
     include_str!("kernels/salt.metal")
@@ -40,80 +64,96 @@ fn plane_index(p: PhaseParams) -> usize {
     }
 }
 
+fn new_buffer(device: &Device, bytes: usize) -> Buffer {
+    device
+        .newBufferWithLength_options(bytes.max(8), MTLResourceOptions::StorageModeShared)
+        .unwrap_or_else(|| panic!("could not allocate a {bytes}-byte Metal buffer"))
+}
+
+fn size(width: usize, height: usize, depth: usize) -> MTLSize {
+    MTLSize { width, height, depth }
+}
+
 impl MetalEngine {
     pub fn new(dims: Dims, packed: bool) -> Result<Self, String> {
-        let device = Device::system_default().ok_or("no Metal device")?;
-        let opts = metal::CompileOptions::new();
-        opts.set_fast_math_enabled(true);
-        let lib = device.new_library_with_source(&source(), &opts)?;
-        let pipe = |name: &str| -> Result<ComputePipelineState, String> {
-            let f = lib.get_function(name, None)?;
-            device.new_compute_pipeline_state_with_function(&f)
+        let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
+        let opts = MTLCompileOptions::new();
+        opts.setMathMode(MTLMathMode::Fast);
+        let lib = device
+            .newLibraryWithSource_options_error(&NSString::from_str(&source()), Some(&opts))
+            .map_err(|e| e.localizedDescription().to_string())?;
+        let pipe = |name: &str| -> Result<Pipeline, String> {
+            let f = lib.newFunctionWithName(&NSString::from_str(name)).ok_or(format!("no kernel {name}"))?;
+            device.newComputePipelineStateWithFunction_error(&f).map_err(|e| e.localizedDescription().to_string())
         };
-        let shared = MTLResourceOptions::StorageModeShared;
         let (pipes, store) = if packed {
             let layout = Layout::new(dims, 1)?;
-            let bufs = [device.new_buffer(8, shared), device.new_buffer(8, shared)];
+            let bufs = [new_buffer(&device, 8), new_buffer(&device, 8)];
             ([pipe("packed_xy")?, pipe("packed_yz")?, pipe("packed_xz")?], Store::Packed { layout, bufs, cur: 0 })
         } else {
             if dims.len() >= 1 << 31 {
                 return Err("byte engine is limited to 2^31 cells; use metal-packed".into());
             }
-            let buf = device.new_buffer(dims.len() as u64, shared);
+            let buf = new_buffer(&device, dims.len());
             ([pipe("salt_xy")?, pipe("salt_yz")?, pipe("salt_xz")?], Store::Bytes(buf))
         };
-        let queue = device.new_command_queue();
+        let queue = device.newCommandQueue().ok_or("no Metal command queue")?;
         Ok(Self { dims, clock: 0, device, queue, pipes, store })
     }
 
     fn run(&mut self, clocks: &[i32]) {
         let d = self.dims;
         for chunk in clocks.chunks(BATCH) {
-            objc::rc::autoreleasepool(|| {
-                let cb = self.queue.new_command_buffer();
-                let enc = cb.new_compute_command_encoder();
+            autoreleasepool(|_| {
+                let cb = self.queue.commandBuffer().expect("command buffer");
+                let enc = cb.computeCommandEncoder().expect("compute encoder");
                 for &c in chunk {
                     let p = phase_params(c);
                     let pipe = &self.pipes[plane_index(p)];
-                    enc.set_compute_pipeline_state(pipe);
-                    let w = pipe.thread_execution_width();
-                    match &mut self.store {
-                        Store::Bytes(buf) => {
-                            let grid = MTLSize::new(d.x as u64 / 2, d.y as u64, d.z as u64);
-                            enc.set_buffer(0, Some(buf), 0);
-                            let params = [d.x as i32, d.y as i32, d.z as i32, p.active_parity as i32];
-                            enc.set_bytes(1, 16, params.as_ptr() as *const _);
-                            let h = (pipe.max_total_threads_per_threadgroup() / w).min(4);
-                            enc.dispatch_threads(grid, MTLSize::new(w.min(grid.width), h, 1));
-                        }
-                        Store::Packed { layout, bufs, cur } => {
-                            enc.set_buffer(0, Some(&bufs[*cur]), 0);
-                            enc.set_buffer(1, Some(&bufs[1 - *cur]), 0);
-                            let params = [layout.nwx() as i32, d.y as i32, d.z as i32, p.active_parity as i32, layout.planes as i32];
-                            enc.set_bytes(2, 20, params.as_ptr() as *const _);
-                            let n = layout.plane_words() as u64;
-                            enc.dispatch_threads(MTLSize::new(n, 1, 1), MTLSize::new(w * 4, 1, 1));
-                            *cur = 1 - *cur;
+                    enc.setComputePipelineState(pipe);
+                    let w = pipe.threadExecutionWidth();
+                    // SAFETY: buffer indices and parameter sizes match the kernel
+                    // signatures in kernels/salt.metal, and the grids cover exactly
+                    // the cells (or words) the kernels bounds-check against.
+                    unsafe {
+                        match &mut self.store {
+                            Store::Bytes(buf) => {
+                                let grid = size(d.x as usize / 2, d.y as usize, d.z as usize);
+                                enc.setBuffer_offset_atIndex(Some(buf), 0, 0);
+                                let params = [d.x as i32, d.y as i32, d.z as i32, p.active_parity as i32];
+                                enc.setBytes_length_atIndex(NonNull::from(&params).cast::<c_void>(), 16, 1);
+                                let h = (pipe.maxTotalThreadsPerThreadgroup() / w).min(4);
+                                enc.dispatchThreads_threadsPerThreadgroup(grid, size(w.min(grid.width), h, 1));
+                            }
+                            Store::Packed { layout, bufs, cur } => {
+                                enc.setBuffer_offset_atIndex(Some(&bufs[*cur]), 0, 0);
+                                enc.setBuffer_offset_atIndex(Some(&bufs[1 - *cur]), 0, 1);
+                                let params = [layout.nwx() as i32, d.y as i32, d.z as i32, p.active_parity as i32, layout.planes as i32];
+                                enc.setBytes_length_atIndex(NonNull::from(&params).cast::<c_void>(), 20, 2);
+                                enc.dispatchThreads_threadsPerThreadgroup(size(layout.plane_words(), 1, 1), size(w * 4, 1, 1));
+                                *cur = 1 - *cur;
+                            }
                         }
                     }
                 }
-                enc.end_encoding();
+                enc.endEncoding();
                 cb.commit();
-                cb.wait_until_completed();
+                cb.waitUntilCompleted();
             });
         }
     }
 }
 
 fn slice<T>(b: &Buffer, n: usize) -> &mut [T] {
-    unsafe { std::slice::from_raw_parts_mut(b.contents() as *mut T, n) }
+    unsafe { std::slice::from_raw_parts_mut(b.contents().as_ptr() as *mut T, n) }
 }
 
 impl Engine for MetalEngine {
     fn name(&self) -> String {
+        let gpu = self.device.name();
         match &self.store {
-            Store::Bytes(_) => format!("metal ({})", self.device.name()),
-            Store::Packed { layout, .. } => format!("metal-packed ({}, {} planes)", self.device.name(), layout.planes),
+            Store::Bytes(_) => format!("metal ({gpu})"),
+            Store::Packed { layout, .. } => format!("metal-packed ({gpu}, {} planes)", layout.planes),
         }
     }
     fn dims(&self) -> Dims {
@@ -129,9 +169,7 @@ impl Engine for MetalEngine {
             Store::Packed { layout, bufs, cur } => {
                 *layout = Layout::new(self.dims, planes_for(lattice).expect("states")).unwrap();
                 let words = pack(lattice, *layout);
-                let bytes = (words.len() * 8) as u64;
-                let shared = MTLResourceOptions::StorageModeShared;
-                *bufs = [self.device.new_buffer(bytes, shared), self.device.new_buffer(bytes, shared)];
+                *bufs = [new_buffer(&self.device, words.len() * 8), new_buffer(&self.device, words.len() * 8)];
                 *cur = 0;
                 slice(&bufs[0], words.len()).copy_from_slice(&words);
             }
