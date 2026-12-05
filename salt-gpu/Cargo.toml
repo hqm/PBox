@@ -1,0 +1,22 @@
+[package]
+name = "salt-gpu"
+version = "0.1.0"
+edition = "2021"
+description = "Fredkin/Miller Busy Box (SALT) reversible 3D CA on GPU: CUDA, Metal, and multithreaded CPU"
+license = "MIT"
+
+[features]
+default = []
+cuda = ["dep:cudarc", "cudarc/cuda-version-from-build-system"]
+
+[dependencies]
+rayon = "1.12"
+cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = "0.33"
+objc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
