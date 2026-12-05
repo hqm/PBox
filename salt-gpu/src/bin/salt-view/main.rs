@@ -5,15 +5,19 @@
 //!
 //!   salt-view [--engine metal-packed] [--size 256] [--seed rule5] [--density 0.02] [--rng 1] [--run]
 //!
-//!   --shot FILE.png [--shot-after SECONDS]   save one window image and quit
+//!   --trail cells|com [--trail-points N] [--every-phase]   start with trails on
+//!   --speed PHASES_PER_SEC                                limit the simulation speed
+//!   --shot FILE.png [--shot-after SECONDS]                save one window image and quit
 //!
 //! Space run/pause, N one phase, C one 6-phase cycle, T reverse time, R reset,
-//! P save the window as salt-<clock>.png.
+//! L cycle trails (off / every cell / centre of mass), P save the window as
+//! salt-<clock>.png.
 //! Drag to orbit, right-drag to pan, scroll to zoom.
 
 mod png;
 mod render;
 mod sim;
+mod trail;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -24,6 +28,7 @@ use salt_gpu::{engine_names, phase_params, Dims};
 
 use render::{DrawParams, Renderer};
 use sim::{Cmd, Setup, Sim};
+use trail::TrailMode;
 
 const SEEDS: [(&str, &str); 6] = [
     ("rule5", "Rule5: 32 chains"),
@@ -49,7 +54,7 @@ fn setup_from_args() -> Setup {
     let mut opts = HashMap::new();
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
-        if k == "--run" || k == "--version" {
+        if k == "--run" || k == "--every-phase" {
             continue;
         }
         opts.insert(k.trim_start_matches("--").to_string(), it.next().unwrap_or_default());
@@ -106,6 +111,9 @@ struct App {
     max_points: usize,
     point_size: f32,
     show_box: bool,
+    trail_mode: TrailMode,
+    trail_points: usize,
+    every_phase: bool,
     /// Pending screenshot path, and the scripted one from --shot.
     shot_path: Option<String>,
     scripted_shot: Option<(String, std::time::Instant)>,
@@ -128,7 +136,18 @@ impl App {
         let renderer = Renderer::new(gl)?;
         let ctx = cc.egui_ctx.clone();
         let sim = Sim::start(setup.clone(), move || ctx.request_repaint());
-        if std::env::args().any(|a| a == "--run") {
+        let flag = |f: &str| std::env::args().any(|a| a == f);
+        let trail_mode = match arg("--trail").as_deref() {
+            Some("cells") => TrailMode::EveryCell,
+            Some("com") => TrailMode::CenterOfMass,
+            _ => TrailMode::Off,
+        };
+        let trail_points = arg("--trail-points").and_then(|v| v.parse().ok()).unwrap_or(200_000);
+        let speed: Option<f64> = arg("--speed").and_then(|v| v.parse().ok());
+        sim.send(Cmd::Trail(trail_mode, trail_points));
+        sim.send(Cmd::EveryPhase(flag("--every-phase")));
+        sim.send(Cmd::Speed(speed));
+        if flag("--run") {
             sim.send(Cmd::Run(true));
         }
         Ok(Self {
@@ -136,12 +155,15 @@ impl App {
             renderer: Arc::new(Mutex::new(renderer)),
             cam: Camera::fit(setup.dims),
             setup,
-            max_speed: true,
-            speed: 60.0,
+            max_speed: speed.is_none(),
+            speed: speed.unwrap_or(60.0),
             hz: 30.0,
             max_points: 2_000_000,
             point_size: 0.9,
             show_box: true,
+            trail_mode,
+            trail_points,
+            every_phase: flag("--every-phase"),
             shot_path: None,
             scripted_shot: arg("--shot").map(|p| {
                 let secs: f64 = arg("--shot-after").and_then(|v| v.parse().ok()).unwrap_or(3.0);
@@ -157,6 +179,11 @@ impl App {
             self.cam = Camera::fit(self.setup.dims);
         }
         self.sim.send(Cmd::Reset(self.setup.clone()));
+    }
+
+    fn set_trail(&mut self, mode: TrailMode) {
+        self.trail_mode = mode;
+        self.sim.send(Cmd::Trail(mode, self.trail_points));
     }
 
     fn request_shot(&mut self, ctx: &egui::Context, path: Option<String>) {
@@ -204,6 +231,9 @@ impl App {
         }
         if pressed(egui::Key::R) {
             self.reset();
+        }
+        if pressed(egui::Key::L) {
+            self.set_trail(self.trail_mode.next());
         }
         if pressed(egui::Key::P) {
             self.request_shot(ctx, None);
@@ -287,6 +317,39 @@ impl App {
         ui.checkbox(&mut self.show_box, "lattice box");
         ui.separator();
 
+        ui.label("Trails (L)");
+        ui.horizontal(|ui| {
+            for m in [TrailMode::Off, TrailMode::EveryCell, TrailMode::CenterOfMass] {
+                if ui.selectable_label(self.trail_mode == m, m.label()).clicked() {
+                    self.set_trail(m);
+                }
+            }
+        });
+        let mut tp = self.trail_points as f64;
+        let r = ui.add(egui::Slider::new(&mut tp, 1_000.0..=10_000_000.0).logarithmic(true).text("trail points"));
+        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+            self.trail_points = tp as usize;
+            self.set_trail(self.trail_mode);
+        } else if r.changed() {
+            self.trail_points = tp as usize;
+        }
+        let r = ui.checkbox(&mut self.every_phase, "crumb every phase").on_hover_text(
+            "Sample after every phase instead of at the sample rate, so the trail misses no phase. Caps the simulation to the speed of sampling.",
+        );
+        if r.changed() {
+            self.sim.send(Cmd::EveryPhase(self.every_phase));
+        }
+        {
+            let t = self.sim.shared.trail.lock().unwrap();
+            if t.settings.mode != TrailMode::Off {
+                ui.small(format!("{} crumbs from {} samples", t.buf.len(), t.seq));
+            }
+        }
+        if ui.button("Clear trail").clicked() {
+            self.sim.send(Cmd::ClearTrail);
+        }
+        ui.separator();
+
         ui.label("Setup (applies on Reset)");
         egui::ComboBox::from_label("engine").selected_text(&self.setup.engine).show_ui(ui, |ui| {
             for n in engine_names() {
@@ -324,7 +387,7 @@ impl App {
             ui.small(&self.status);
         }
         ui.separator();
-        ui.small("Space run/pause · N phase · C cycle · T reverse · R reset · P save\nDrag orbit · right-drag pan · scroll zoom");
+        ui.small("Space run/pause · N phase · C cycle · T reverse · R reset · L trails · P save\nDrag orbit · right-drag pan · scroll zoom");
     }
 
     fn view(&mut self, ui: &mut egui::Ui, frame: Option<Arc<sim::Frame>>) {
@@ -358,9 +421,10 @@ impl App {
             background: [0.07, 0.08, 0.10],
         };
         let renderer = self.renderer.clone();
+        let shared = self.sim.shared.clone();
         let cb = egui_glow::CallbackFn::new(move |info, painter| {
             let h = info.viewport_in_pixels().height_px as f32;
-            renderer.lock().unwrap().paint(painter.gl(), frame.as_ref(), &params, h);
+            renderer.lock().unwrap().paint(painter.gl(), frame.as_ref(), &shared.trail, &params, h);
         });
         ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(cb) });
 

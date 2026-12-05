@@ -1,7 +1,8 @@
 //! Simulation thread: runs the engine as fast as allowed, and at the sample rate
 //! hands a copy of the state to an extractor thread that builds the point list.
 //! If the extractor is still busy, that sample is skipped; the GPU never waits
-//! on the display.
+//! on the display. (With "every phase" on, it samples after every phase and
+//! waits instead, so trails miss nothing.)
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -10,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use salt_gpu::points::{extract, Point};
 use salt_gpu::{make_engine, seeds, Dims, Engine, Sample};
+
+use crate::trail::{Trail, TrailMode, TrailSettings};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Setup {
@@ -30,7 +33,22 @@ pub enum Cmd {
     /// Phases per second, or `None` for as fast as the engine goes.
     Speed(Option<f64>),
     MaxPoints(usize),
+    Trail(TrailMode, usize),
+    ClearTrail,
+    /// Sample after every phase and never skip one (caps speed to the display).
+    EveryPhase(bool),
 }
+
+/// One sample on its way to the extractor.
+struct Job {
+    sample: Sample,
+    clock: i32,
+    dims: Dims,
+    max_points: usize,
+    trail: TrailSettings,
+}
+
+const NO_TRAIL: TrailSettings = TrailSettings { mode: TrailMode::Off, capacity: 200_000, epoch: 0 };
 
 /// What the display draws: one sampled state.
 pub struct Frame {
@@ -56,10 +74,10 @@ pub struct Stats {
     pub error: Option<String>,
 }
 
-#[derive(Default)]
 pub struct Shared {
     pub frame: Mutex<Option<Arc<Frame>>>,
     pub stats: Mutex<Stats>,
+    pub trail: Mutex<Trail>,
 }
 
 pub struct Sim {
@@ -70,10 +88,14 @@ pub struct Sim {
 impl Sim {
     pub fn start(setup: Setup, repaint: impl Fn() + Send + Sync + 'static) -> Sim {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            frame: Mutex::new(None),
+            stats: Mutex::new(Stats::default()),
+            trail: Mutex::new(Trail::new(NO_TRAIL)),
+        });
         let repaint = Arc::new(repaint);
 
-        let (stx, srx) = mpsc::sync_channel::<(Sample, i32, Dims, usize)>(1);
+        let (stx, srx) = mpsc::sync_channel::<Job>(1);
         let (sh, rp) = (shared.clone(), repaint.clone());
         thread::Builder::new().name("salt-extract".into()).spawn(move || extractor(srx, sh, rp)).unwrap();
 
@@ -87,13 +109,15 @@ impl Sim {
     }
 }
 
-fn extractor(rx: Receiver<(Sample, i32, Dims, usize)>, shared: Arc<Shared>, repaint: Arc<dyn Fn() + Send + Sync>) {
+fn extractor(rx: Receiver<Job>, shared: Arc<Shared>, repaint: Arc<dyn Fn() + Send + Sync>) {
     let mut seq = 0;
     let mut window = (Instant::now(), 0u32);
-    while let Ok((sample, clock, dims, max)) = rx.recv() {
+    while let Ok(job) = rx.recv() {
         let t = Instant::now();
-        let p = extract(&sample, max);
-        drop(sample);
+        let (clock, dims) = (job.clock, job.dims);
+        let p = extract(&job.sample, job.max_points);
+        drop(job.sample);
+        shared.trail.lock().unwrap().add(job.trail, &p.points);
         seq += 1;
         let frame = Frame { seq, points: p.points, population: p.population, stride: p.stride, clock, dims };
         *shared.frame.lock().unwrap() = Some(Arc::new(frame));
@@ -123,6 +147,8 @@ struct State {
     paced: f64,
     /// Seconds per phase, smoothed.
     sec_per_phase: f64,
+    trail: TrailSettings,
+    every_phase: bool,
 }
 
 fn build(setup: &Setup) -> Result<Box<dyn Engine + Send>, String> {
@@ -133,7 +159,7 @@ fn build(setup: &Setup) -> Result<Box<dyn Engine + Send>, String> {
     Ok(e)
 }
 
-fn run(setup: Setup, rx: Receiver<Cmd>, samples: SyncSender<(Sample, i32, Dims, usize)>, shared: Arc<Shared>, repaint: Arc<dyn Fn() + Send + Sync>) {
+fn run(setup: Setup, rx: Receiver<Cmd>, samples: SyncSender<Job>, shared: Arc<Shared>, repaint: Arc<dyn Fn() + Send + Sync>) {
     let engine = match build(&setup) {
         Ok(e) => e,
         Err(e) => {
@@ -154,6 +180,8 @@ fn run(setup: Setup, rx: Receiver<Cmd>, samples: SyncSender<(Sample, i32, Dims, 
         pace_start: Instant::now(),
         paced: 0.0,
         sec_per_phase: 1e-4,
+        trail: NO_TRAIL,
+        every_phase: false,
     };
     let mut dirty = true; // state changed since the last sample
     let mut next_sample = Instant::now();
@@ -181,6 +209,9 @@ fn run(setup: Setup, rx: Receiver<Cmd>, samples: SyncSender<(Sample, i32, Dims, 
             // End the batch at the next sample deadline if it comes first.
             let until_sample = next_sample.saturating_duration_since(Instant::now()).as_secs_f64();
             let mut n = batch_size(&s).min(((until_sample / s.sec_per_phase.max(1e-7)) as u32).max(1));
+            if s.every_phase {
+                n = 1;
+            }
             if let Some(rate) = s.speed {
                 let allowed = rate * s.pace_start.elapsed().as_secs_f64() - s.paced;
                 if allowed < 1.0 {
@@ -222,8 +253,14 @@ fn run(setup: Setup, rx: Receiver<Cmd>, samples: SyncSender<(Sample, i32, Dims, 
         }
 
         let now = Instant::now();
-        if dirty && now >= next_sample {
-            let item = (s.engine.sample(), s.engine.clock(), s.engine.dims(), s.max_points);
+        if dirty && s.every_phase {
+            let job = Job { sample: s.engine.sample(), clock: s.engine.clock(), dims: s.engine.dims(), max_points: s.max_points, trail: s.trail };
+            if samples.send(job).is_err() {
+                return;
+            }
+            dirty = false;
+        } else if dirty && now >= next_sample {
+            let item = Job { sample: s.engine.sample(), clock: s.engine.clock(), dims: s.engine.dims(), max_points: s.max_points, trail: s.trail };
             match samples.try_send(item) {
                 Ok(()) => {
                     dirty = false;
@@ -275,6 +312,7 @@ fn apply(s: &mut State, c: Cmd, shared: &Shared) -> bool {
                 Err(e) => shared.stats.lock().unwrap().error = Some(e),
             }
             s.running = false;
+            s.trail.epoch += 1;
             true
         }
         Cmd::SampleHz(h) => {
@@ -290,6 +328,19 @@ fn apply(s: &mut State, c: Cmd, shared: &Shared) -> bool {
         Cmd::MaxPoints(m) => {
             s.max_points = m;
             true
+        }
+        Cmd::Trail(mode, capacity) => {
+            let next = TrailSettings { mode, capacity: capacity.max(1), epoch: s.trail.epoch + 1 };
+            s.trail = next;
+            true // resample so the trail starts now
+        }
+        Cmd::ClearTrail => {
+            s.trail.epoch += 1;
+            true
+        }
+        Cmd::EveryPhase(on) => {
+            s.every_phase = on;
+            false
         }
     }
 }

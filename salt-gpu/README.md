@@ -58,6 +58,16 @@ reverses time, R resets with the setup in the side panel, and P saves the window
 as `salt-<clock>.png`. Drag to orbit, right-drag to pan, scroll to zoom.
 `--shot FILE.png --shot-after SECONDS` saves one image and quits.
 
+Trails work like the Java sketch's `trails` setting (key L, or `--trail
+cells|com`): off, a cyan crumb at every cell, or a green crumb at the centre of
+mass (a plain mean, as in the original). Crumbs go into a ring buffer of a set
+number of points (`--trail-points`, default 200,000) and darken with age. They
+are taken once per sample, so a fast run leaves gaps between crumbs. "crumb
+every phase" (`--every-phase`) samples after every phase and never skips one,
+like the original, which caps the simulation to the sampling speed (about 2,000
+phases/s for Rule5 at 256³). `--speed` limits phases per second, for example
+`--seed rule2 --trail com --every-phase --speed 2000`.
+
 On an M3, Rule5 at 256³ runs at about 17.5k phases/s while showing 30
 samples/s. A 512³ gas at 8% density (10.7M cells) runs at about 950 phases/s and
 draws 1.8M points per sample.
@@ -129,7 +139,7 @@ It prints the same FNV checksum that `salt run` / `salt bench` print.
 - `src/cuda.rs`, `src/metal.rs`: engines
 - `src/seeds.rs`: starting configurations from the Java rules
 - `src/points.rs`: sampled state to a display point list
-- `src/bin/salt-view/`: the viewer (`sim.rs` engine thread, `render.rs` OpenGL points, `main.rs` UI)
+- `src/bin/salt-view/`: the viewer (`sim.rs` engine thread, `render.rs` OpenGL points, `trail.rs` trails, `main.rs` UI)
 
 ## Not ported
 
